@@ -12,6 +12,7 @@
 
 #include "FrameUtil.h"
 #include "vni_aes.h"
+#include "vni_frameutil.h"
 #include "vni_heatshrink.h"
 #include "vni_internal.h"
 
@@ -52,7 +53,7 @@ std::vector<uint8_t> read_bytes_required(std::istream& in, size_t len) {
   return out;
 }
 
-uint8_t reverse_bits(uint8_t a) { return FrameUtil::Helper::ReverseByte(a); }
+uint8_t reverse_bits(uint8_t a) { return frameutil::ReverseByte(a); }
 
 Palette* find_palette(PalFile* pal, uint16_t palette_index) {
   if (!pal) {
@@ -113,9 +114,9 @@ std::vector<uint8_t> join_planes(
     std::copy(planes[i].begin(), planes[i].end(),
               packed.begin() + i * plane_size);
   }
-  FrameUtil::Helper::Join(data.data(), static_cast<uint16_t>(dim.width),
-                          static_cast<uint16_t>(dim.height),
-                          static_cast<uint8_t>(planes.size()), packed.data());
+  frameutil::Join(data.data(), static_cast<uint16_t>(dim.width),
+                  static_cast<uint16_t>(dim.height),
+                  static_cast<uint8_t>(planes.size()), packed.data());
 
   return data;
 }
@@ -141,12 +142,12 @@ std::vector<uint8_t> scale2x_indexed(const std::vector<uint8_t>& data,
 }
 
 void clear_plane(std::vector<uint8_t>& plane) {
-  FrameUtil::Helper::ClearPlane(plane.data(), plane.size());
+  frameutil::ClearPlane(plane.data(), plane.size());
 }
 
 void or_plane(const std::vector<uint8_t>& src, std::vector<uint8_t>& dest) {
   size_t count = std::min(src.size(), dest.size());
-  FrameUtil::Helper::OrPlane(src.data(), dest.data(), count);
+  frameutil::OrPlane(src.data(), dest.data(), count);
 }
 
 std::vector<uint8_t> combine_plane_with_mask(
@@ -154,30 +155,32 @@ std::vector<uint8_t> combine_plane_with_mask(
     const std::vector<uint8_t>& mask) {
   size_t count = std::min({base.size(), overlay.size(), mask.size()});
   std::vector<uint8_t> out(count, 0);
-  FrameUtil::Helper::CombinePlaneWithMask(base.data(), overlay.data(),
-                                          mask.data(), out.data(), count);
+  frameutil::CombinePlaneWithMask(base.data(), overlay.data(), mask.data(),
+                                  out.data(), count);
   return out;
 }
 
 uint32_t checksum_plane(const std::vector<uint8_t>& plane, bool reverse) {
-  return FrameUtil::Helper::Checksum(plane.data(), plane.size(), reverse);
+  return frameutil::Checksum(plane.data(), plane.size(), reverse);
 }
 
 uint32_t checksum_plane_with_mask(const std::vector<uint8_t>& plane,
                                   const std::vector<uint8_t>& mask,
                                   bool reverse) {
   size_t count = std::min(plane.size(), mask.size());
-  return FrameUtil::Helper::ChecksumWithMask(plane.data(), mask.data(), count,
-                                             reverse);
+  return frameutil::ChecksumWithMask(plane.data(), mask.data(), count, reverse);
 }
 
-int64_t now_ms() {
+}  // namespace
+
+int64_t Context::now_ms() const {
+  if (fixed_time_ms >= 0) {
+    return fixed_time_ms;
+  }
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
-
-}  // namespace
 
 uint32_t Context::tick() const { return static_cast<uint32_t>(now_ms()); }
 
@@ -551,7 +554,7 @@ static void start_lcm(FrameSeq& seq) {
   size_t plane_count = seq.frames[0].planes.size();
   for (size_t i = 0; i < plane_count; i++) {
     seq.lcm_buffer_planes.emplace_back(
-        FrameUtil::Helper::NewPlane(static_cast<uint16_t>(seq.size.width),
+        frameutil::NewPlane(static_cast<uint16_t>(seq.size.width),
                                     static_cast<uint16_t>(seq.size.height)));
   }
   for (auto& plane : seq.lcm_buffer_planes) {
@@ -559,18 +562,18 @@ static void start_lcm(FrameSeq& seq) {
   }
   if (seq.switch_mode == SwitchMode::MaskedReplace) {
     seq.replace_mask =
-        FrameUtil::Helper::NewPlane(static_cast<uint16_t>(seq.size.width),
+        frameutil::NewPlane(static_cast<uint16_t>(seq.size.width),
                                     static_cast<uint16_t>(seq.size.height));
   }
 }
 
-static void start_replace(FrameSeq& seq) {
-  seq.last_tick = now_ms();
+static void start_replace(const Context* ctx, FrameSeq& seq) {
+  seq.last_tick = ctx->now_ms();
   seq.timer = 0;
 }
 
-static void start_enhance(FrameSeq& seq) {
-  seq.last_tick = now_ms();
+static void start_enhance(const Context* ctx, FrameSeq& seq) {
+  seq.last_tick = ctx->now_ms();
   seq.timer = 0;
 }
 
@@ -621,8 +624,9 @@ static void render_animation(Context* ctx, FrameSeq& seq, const Dimensions& dim,
                              const std::vector<std::vector<uint8_t>>& planes) {
   if (seq.switch_mode == SwitchMode::ColorMask ||
       seq.switch_mode == SwitchMode::Replace) {
-    int64_t delay = now_ms() - seq.last_tick;
-    seq.last_tick = now_ms();
+    const int64_t now = ctx->now_ms();
+    int64_t delay = now - seq.last_tick;
+    seq.last_tick = now;
     seq.timer -= delay;
     if (seq.timer > 0) {
       if (seq.frame_index > 0) {
@@ -742,7 +746,7 @@ static void start_animation(Context* ctx, Mapping& mapping,
   ctx->palette_reset_at = -1;
 
   if (!mapping.is_animation() && mapping.duration > 0) {
-    ctx->palette_reset_at = now_ms() + mapping.duration;
+    ctx->palette_reset_at = ctx->now_ms() + mapping.duration;
   }
 
   if (!mapping.is_animation()) {
@@ -763,11 +767,11 @@ static void start_animation(Context* ctx, Mapping& mapping,
   switch (mapping.mode) {
     case SwitchMode::ColorMask:
     case SwitchMode::Follow:
-      start_enhance(*ctx->active_seq);
+      start_enhance(ctx, *ctx->active_seq);
       break;
     case SwitchMode::Replace:
     case SwitchMode::FollowReplace:
-      start_replace(*ctx->active_seq);
+      start_replace(ctx, *ctx->active_seq);
       break;
     case SwitchMode::LayeredColorMask:
     case SwitchMode::MaskedReplace:
@@ -841,7 +845,7 @@ static void maybe_reset_palette(Context* ctx) {
   if (ctx->palette_reset_at < 0) {
     return;
   }
-  if (now_ms() >= ctx->palette_reset_at) {
+  if (ctx->now_ms() >= ctx->palette_reset_at) {
     if (ctx->default_palette) {
       ctx->palette = ctx->default_palette;
     }
@@ -1051,6 +1055,37 @@ const Vni_Frame_Struc* Vni_GetFrame(const Vni_Context* ctx) {
   frame.frame = context->output.data.data();
   frame.palette = context->output.palette.data();
   return &frame;
+}
+
+uint32_t Vni_SetPalette(Vni_Context* ctx, uint32_t palette_index) {
+  if (!ctx || palette_index > 0xffff) {
+    return 0;
+  }
+  auto* context = reinterpret_cast<Context*>(ctx);
+  if (!context->pal) {
+    return 0;
+  }
+  if (context->active_seq) {
+    context->active_seq->is_running = false;
+    context->active_seq = nullptr;
+  }
+  Palette* palette = find_palette(context->pal.get(), static_cast<uint16_t>(palette_index));
+  if (!palette) {
+    return 0;
+  }
+  context->palette = palette;
+  context->palette_reset_at = -1;
+  context->reset_embedded = false;
+  context->last_embedded_palette = -1;
+  return 1;
+}
+
+void Vni_SetTime(Vni_Context* ctx, int64_t time_ms) {
+  if (!ctx) {
+    return;
+  }
+  auto* context = reinterpret_cast<Context*>(ctx);
+  context->fixed_time_ms = time_ms < 0 ? -1 : time_ms;
 }
 
 void Vni_SetScalerMode(Vni_Context* ctx, uint32_t mode) {
