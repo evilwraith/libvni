@@ -28,7 +28,12 @@ enum class SwitchMode : uint8_t {
   Follow = 4,
   LayeredColorMask = 5,
   FollowReplace = 6,
-  MaskedReplace = 7
+  MaskedReplace = 7,
+  // Replace and ColorMask variants that do not restart when their trigger
+  // shows up again while playing; ColorMaskLoop also starts over at the end
+  // instead of finishing (PIN2DMD editor, dmd-extensions SwitchMode 8 and 9).
+  ReplaceNoRetrigger = 8,
+  ColorMaskLoop = 9
 };
 
 struct Mapping {
@@ -73,6 +78,9 @@ struct FrameSeq {
   uint32_t animation_duration = 0;
   Dimensions size;
   SwitchMode switch_mode = SwitchMode::Palette;
+  // FSQ only: an FSQ animation is laid out by the mode it is played in, so it is
+  // read once per (offset, mode) and found by both.
+  SwitchMode read_mode = SwitchMode::Palette;
 
   std::vector<std::vector<uint8_t>> masks;
 
@@ -88,6 +96,7 @@ struct FrameSeq {
 
 struct VniFile {
   uint16_t version = 0;
+  bool fsq = false;  // animations read from an FSQ file (v1 palettes)
   std::vector<FrameSeq> animations;
   Dimensions dimensions;
 };

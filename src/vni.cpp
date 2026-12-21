@@ -1,11 +1,18 @@
 #include "vni.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <sstream>
+#include <vector>
+
+#include <zlib.h>
 
 #include "FrameUtil.h"
+#include "vni_aes.h"
 #include "vni_heatshrink.h"
 #include "vni_internal.h"
 
@@ -234,7 +241,8 @@ static bool read_pal_file(std::istream& in, PalFile* pal) {
     in.seekg(pos);
     size_t remaining = static_cast<size_t>(end - pos);
     size_t mask_bytes = remaining / num_masks;
-    if (mask_bytes != 256 && mask_bytes != 512 && mask_bytes != 1536) {
+    if (mask_bytes != 256 && mask_bytes != 512 && mask_bytes != 1536 &&
+        mask_bytes != 2048) {
       return true;
     }
     pal->masks.clear();
@@ -427,12 +435,258 @@ static bool read_vni_file(std::istream& in, VniFile* vni) {
   return true;
 }
 
-static FrameSeq* find_animation(VniFile* vni, uint32_t offset) {
+// FSQ: the animation file that comes with a v1 palette, alone or as a PAC
+// animation chunk. It starts with "FSQ " and a version byte (older files have
+// no header) and has no index: animations are found at the offsets of the
+// palette's mappings, and how one is stored depends on the mode it is played
+// in, so each is read for the (offset, mode) of its mapping. Unlike VNI, the
+// planes hold the leftmost pixel in the least significant bit already.
+// Follows dmd-extensions FsqFile / FsqFrameSeq / FsqAnimationFrame.
+static bool is_color_mask_mode(SwitchMode mode) {
+  return mode == SwitchMode::ColorMask || mode == SwitchMode::Follow ||
+         mode == SwitchMode::LayeredColorMask ||
+         mode == SwitchMode::ColorMaskLoop;
+}
+
+static bool fsq_dimensions(size_t plane_size, Dimensions* dim) {
+  switch (plane_size) {
+    case 256:  // 128x16, played padded to 128x32 like the input
+    case 512:
+      *dim = Dimensions(128, 32);
+      return true;
+    case 1536:
+      *dim = Dimensions(192, 64);
+      return true;
+    case 2048:
+      *dim = Dimensions(256, 64);
+      return true;
+    default:
+      return false;
+  }
+}
+
+// 128x16 planes go in the middle of a 128x32 plane, where Vni_Colorize centers
+// a 128x16 input frame.
+static void pad_small_plane(std::vector<uint8_t>& plane) {
+  if (plane.size() != 256) {
+    return;
+  }
+  std::vector<uint8_t> padded(512, 0);
+  std::copy(plane.begin(), plane.end(), padded.begin() + 128);
+  plane = std::move(padded);
+}
+
+static bool read_fsq_frame_seq(const std::vector<uint8_t>& data,
+                               uint32_t offset, int version, SwitchMode mode,
+                               FrameSeq* seq) {
+  if (offset + 2 > data.size()) {
+    return false;
+  }
+  std::istringstream in(
+      std::string(reinterpret_cast<const char*>(data.data()), data.size()),
+      std::ios::binary);
+  in.seekg(offset);
+  seq->offset = offset;
+  seq->read_mode = mode;
+  seq->name = "FSQ@" + std::to_string(offset);
+
+  const uint16_t num_frames = read_u16_be(in);
+  std::vector<AnimationFrame> frames;
+  std::vector<size_t> plane_sizes;
+  frames.reserve(num_frames);
+  uint32_t duration = 0;
+  for (uint16_t i = 0; i < num_frames; i++) {
+    AnimationFrame frame;
+    frame.time = duration;
+    frame.delay = read_u32_be(in);
+    const uint16_t bit_length = read_u16_be(in);
+    const uint16_t plane_size = read_u16_be(in);
+    if (!in.good() || plane_size == 0) {
+      return false;
+    }
+    if (version >= 2) {
+      frame.hash = read_u32_be(in);
+    }
+    for (uint16_t p = 0; p < bit_length; p++) {
+      const int marker = version >= 2 ? in.get() : 0;
+      if (marker == std::char_traits<char>::eof()) {
+        return false;
+      }
+      auto plane = read_bytes_required(in, plane_size);
+      if (plane.empty()) {
+        return false;
+      }
+      if (marker == 0x01) {  // the replace mask
+        frame.mask = std::move(plane);
+      } else {
+        AnimationPlane ap;
+        ap.marker = static_cast<uint8_t>(marker);
+        ap.plane = std::move(plane);
+        frame.planes.push_back(std::move(ap));
+      }
+    }
+    duration += frame.delay;
+    plane_sizes.push_back(plane_size);
+    frames.push_back(std::move(frame));
+  }
+  seq->animation_duration = duration;
+
+  // v3 Follow scenes keep a little-endian hash table in their first display
+  // frame's first plane, after the 12-byte frame header and the plane marker.
+  if (version > 2 && num_frames > 0 &&
+      (mode == SwitchMode::Follow || mode == SwitchMode::FollowReplace)) {
+    const size_t pos = static_cast<size_t>(offset) + 2 + 13;
+    for (uint16_t i = 0; i < num_frames; i++) {
+      const size_t p = pos + static_cast<size_t>(i) * 4;
+      if (p + 4 > data.size()) {
+        break;
+      }
+      frames[i].hash = static_cast<uint32_t>(data[p]) |
+                       (static_cast<uint32_t>(data[p + 1]) << 8) |
+                       (static_cast<uint32_t>(data[p + 2]) << 16) |
+                       (static_cast<uint32_t>(data[p + 3]) << 24);
+    }
+  }
+
+  // LCM and LRM scenes start with a metadata frame that is not displayed (no
+  // delay, no hash, no replace mask): its planes are the masks and, from v3,
+  // the hash table the other frames are matched against.
+  if (version >= 2 && frames.size() >= 2 &&
+      (mode == SwitchMode::LayeredColorMask ||
+       mode == SwitchMode::MaskedReplace) &&
+      frames[0].delay == 0 && frames[0].hash == 0 && frames[0].mask.empty()) {
+    const AnimationFrame& mask_frame = frames[0];
+    size_t num_masks = mask_frame.planes.size();
+    if (version > 2) {
+      const size_t hashes_per_plane = plane_sizes[0] / 4;
+      if (hashes_per_plane == 0) {
+        return false;
+      }
+      const size_t hash_planes =
+          (num_frames - 1 + hashes_per_plane - 1) / hashes_per_plane;
+      num_masks = num_masks > hash_planes ? num_masks - hash_planes : 0;
+      std::vector<uint8_t> table;
+      for (size_t p = num_masks; p < mask_frame.planes.size(); p++) {
+        table.insert(table.end(), mask_frame.planes[p].plane.begin(),
+                     mask_frame.planes[p].plane.end());
+      }
+      for (size_t i = 1; i < frames.size() && i * 4 <= table.size(); i++) {
+        const size_t p = (i - 1) * 4;
+        frames[i].hash = static_cast<uint32_t>(table[p]) |
+                         (static_cast<uint32_t>(table[p + 1]) << 8) |
+                         (static_cast<uint32_t>(table[p + 2]) << 16) |
+                         (static_cast<uint32_t>(table[p + 3]) << 24);
+      }
+    }
+    seq->masks.clear();
+    for (size_t p = 0; p < num_masks; p++) {
+      seq->masks.push_back(mask_frame.planes[p].plane);
+    }
+    frames.erase(frames.begin());
+    plane_sizes.erase(plane_sizes.begin());
+  }
+
+  // Color-mask scenes below 256x64 store only the planes added to the input;
+  // playback expects all of them, as in VNI.
+  if (is_color_mask_mode(mode)) {
+    for (size_t i = 0; i < frames.size(); i++) {
+      if (plane_sizes[i] != 2048) {
+        std::vector<AnimationPlane> planes(2);
+        for (auto& ap : planes) {
+          ap.plane.assign(plane_sizes[i], 0);
+        }
+        frames[i].planes.insert(frames[i].planes.begin(), planes.begin(),
+                                planes.end());
+      }
+    }
+  }
+
+  // Pad 128x16 planes only now, after the hashes were read from the layout.
+  for (auto& frame : frames) {
+    for (auto& ap : frame.planes) {
+      pad_small_plane(ap.plane);
+    }
+    pad_small_plane(frame.mask);
+    frame.bit_length = static_cast<uint8_t>(frame.planes.size());
+  }
+  for (auto& mask : seq->masks) {
+    pad_small_plane(mask);
+  }
+
+  if (!frames.empty() && !fsq_dimensions(plane_sizes[0], &seq->size)) {
+    std::fprintf(stderr, "VNI: unsupported FSQ plane size %zu at offset %u\n",
+                 plane_sizes[0], static_cast<unsigned>(offset));
+    return false;
+  }
+  seq->frames = std::move(frames);
+  return true;
+}
+
+static bool read_fsq_file(const std::vector<uint8_t>& data, const PalFile& pal,
+                          VniFile* fsq) {
+  fsq->fsq = true;
+  fsq->version = (data.size() >= 5 && std::memcmp(data.data(), "FSQ ", 4) == 0)
+                     ? data[4]
+                     : 0;
+  fsq->animations.clear();
+  uint32_t max_w = 0;
+  uint32_t max_h = 0;
+  for (const auto& entry : pal.mappings) {
+    const Mapping& mapping = entry.second;
+    if (!mapping.is_animation()) {
+      continue;
+    }
+    bool seen = false;
+    for (const auto& seq : fsq->animations) {
+      if (seq.offset == mapping.offset && seq.read_mode == mapping.mode) {
+        seen = true;
+        break;
+      }
+    }
+    if (seen) {
+      continue;
+    }
+    FrameSeq seq;
+    if (!read_fsq_frame_seq(data, mapping.offset, fsq->version, mapping.mode,
+                            &seq)) {
+      std::fprintf(stderr, "VNI: cannot read FSQ animation at offset %u\n",
+                   static_cast<unsigned>(mapping.offset));
+      continue;
+    }
+    max_w = std::max(max_w, seq.size.width);
+    max_h = std::max(max_h, seq.size.height);
+    fsq->animations.push_back(std::move(seq));
+  }
+  fsq->dimensions = fsq->animations.empty() ? Dimensions()
+                                            : Dimensions(max_w, max_h);
+  return true;
+}
+
+// An animation file is VNI when it says so; otherwise FSQ when it says so or
+// when the palette is v1, whose mappings point into an FSQ file
+// (dmd-extensions VniLoader.LoadPacFsq).
+static bool read_animation_file(const std::vector<uint8_t>& data,
+                                const PalFile* pal, VniFile* out) {
+  const bool vpin =
+      data.size() >= 4 && std::memcmp(data.data(), "VPIN", 4) == 0;
+  const bool fsq_header =
+      data.size() >= 4 && std::memcmp(data.data(), "FSQ ", 4) == 0;
+  if (!vpin && pal && (fsq_header || pal->version == 1)) {
+    return read_fsq_file(data, *pal, out);
+  }
+  std::istringstream in(
+      std::string(reinterpret_cast<const char*>(data.data()), data.size()),
+      std::ios::binary);
+  return read_vni_file(in, out);
+}
+
+static FrameSeq* find_animation(VniFile* vni, uint32_t offset,
+                                SwitchMode mode) {
   if (!vni) {
     return nullptr;
   }
   for (auto& seq : vni->animations) {
-    if (seq.offset == offset) {
+    if (seq.offset == offset && (!vni->fsq || seq.read_mode == mode)) {
       return &seq;
     }
   }
@@ -503,10 +757,15 @@ static std::vector<std::vector<uint8_t>> render_lcm(
   std::vector<std::vector<uint8_t>> outplanes(num_planes);
 
   if (seq.switch_mode == SwitchMode::LayeredColorMask) {
-    for (size_t i = 0; i < planes.size() && i < num_planes; i++) {
+    // like the color mask: when the input has as many planes as the scene, the
+    // upper two come from the scene (dmd-extensions FrameSeq.RenderLCM)
+    const size_t num_input = planes.size() < num_planes
+                                 ? planes.size()
+                                 : (num_planes > 2 ? num_planes - 2 : 0);
+    for (size_t i = 0; i < num_input; i++) {
       outplanes[i] = planes[i];
     }
-    for (size_t i = planes.size(); i < num_planes; i++) {
+    for (size_t i = num_input; i < num_planes; i++) {
       outplanes[i] = seq.lcm_buffer_planes[i];
     }
     return outplanes;
@@ -580,10 +839,12 @@ static void output_frame(Context* ctx, FrameSeq& seq, const Dimensions& dim,
   switch (seq.switch_mode) {
     case SwitchMode::ColorMask:
     case SwitchMode::Follow:
+    case SwitchMode::ColorMaskLoop:
       outplanes = render_color_mask(seq, planes, seq.frame_index);
       break;
     case SwitchMode::Replace:
     case SwitchMode::FollowReplace:
+    case SwitchMode::ReplaceNoRetrigger:
       outplanes.clear();
       if (seq.frame_index < seq.frames.size()) {
         for (const auto& plane : seq.frames[seq.frame_index].planes) {
@@ -614,7 +875,9 @@ static void output_frame(Context* ctx, FrameSeq& seq, const Dimensions& dim,
 static void render_animation(Context* ctx, FrameSeq& seq, const Dimensions& dim,
                              const std::vector<std::vector<uint8_t>>& planes) {
   if (seq.switch_mode == SwitchMode::ColorMask ||
-      seq.switch_mode == SwitchMode::Replace) {
+      seq.switch_mode == SwitchMode::Replace ||
+      seq.switch_mode == SwitchMode::ReplaceNoRetrigger ||
+      seq.switch_mode == SwitchMode::ColorMaskLoop) {
     int64_t delay = now_ms() - seq.last_tick;
     seq.last_tick = now_ms();
     seq.timer -= delay;
@@ -626,6 +889,12 @@ static void render_animation(Context* ctx, FrameSeq& seq, const Dimensions& dim,
       seq.frame_index++;
       return;
     }
+  }
+
+  // looping color masks start over instead of finishing
+  if (seq.switch_mode == SwitchMode::ColorMaskLoop &&
+      seq.frame_index >= seq.frames.size() && !seq.frames.empty()) {
+    seq.frame_index = 0;
   }
 
   if (seq.frame_index < seq.frames.size()) {
@@ -709,6 +978,8 @@ static bool detect_lcm(FrameSeq& seq, const std::vector<uint8_t>& plane,
 static void start_animation(Context* ctx, Mapping& mapping,
                             const Dimensions& dim,
                             const std::vector<std::vector<uint8_t>>& planes) {
+  (void)dim;
+  (void)planes;
   if (!ctx->pal) {
     return;
   }
@@ -720,6 +991,13 @@ static void start_animation(Context* ctx, Mapping& mapping,
        ctx->active_seq->switch_mode == SwitchMode::MaskedReplace) &&
       mapping.mode == ctx->active_seq->switch_mode &&
       mapping.offset == ctx->active_seq->offset) {
+    return;
+  }
+  // modes 8 and 9 do not restart when their trigger shows up again
+  if (ctx->active_seq && ctx->active_seq->is_running &&
+      (ctx->active_seq->switch_mode == SwitchMode::ReplaceNoRetrigger ||
+       ctx->active_seq->switch_mode == SwitchMode::ColorMaskLoop) &&
+      mapping.is_animation() && mapping.offset == ctx->active_seq->offset) {
     return;
   }
 
@@ -746,7 +1024,7 @@ static void start_animation(Context* ctx, Mapping& mapping,
   if (!ctx->vni) {
     return;
   }
-  ctx->active_seq = find_animation(ctx->vni.get(), mapping.offset);
+  ctx->active_seq = find_animation(ctx->vni.get(), mapping.offset, mapping.mode);
   if (!ctx->active_seq) {
     return;
   }
@@ -757,10 +1035,12 @@ static void start_animation(Context* ctx, Mapping& mapping,
   switch (mapping.mode) {
     case SwitchMode::ColorMask:
     case SwitchMode::Follow:
+    case SwitchMode::ColorMaskLoop:
       start_enhance(*ctx->active_seq);
       break;
     case SwitchMode::Replace:
     case SwitchMode::FollowReplace:
+    case SwitchMode::ReplaceNoRetrigger:
       start_replace(*ctx->active_seq);
       break;
     case SwitchMode::LayeredColorMask:
@@ -770,8 +1050,10 @@ static void start_animation(Context* ctx, Mapping& mapping,
     default:
       break;
   }
-
-  render_animation(ctx, *ctx->active_seq, dim, planes);
+  // Not rendered here: Vni_Colorize renders the running scene once per input
+  // frame, after trigger_animation has also run the LCM / follow detection.
+  // Rendering here as well advanced timed scenes twice on their trigger frame,
+  // skipping frame 0 whenever it has no delay.
 }
 
 static void trigger_animation(Context* ctx, const Dimensions& dim,
@@ -847,16 +1129,171 @@ static void maybe_reset_palette(Context* ctx) {
 
 using namespace vni;
 
+namespace {
+
+int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+bool hex_to_key16(const char* hex, uint8_t out[16]) {
+  if (!hex) return false;
+  size_t n = std::strlen(hex);
+  if (n != 32) return false;
+  for (size_t i = 0; i < 16; ++i) {
+    int hi = hex_nibble(hex[2 * i]);
+    int lo = hex_nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool gunzip_buffer(const uint8_t* in, size_t in_len,
+                   std::vector<uint8_t>* out) {
+  z_stream zs;
+  std::memset(&zs, 0, sizeof(zs));
+  if (inflateInit2(&zs, 15 + 32) != Z_OK) {
+    return false;
+  }
+  zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(in));
+  zs.avail_in = static_cast<uInt>(in_len);
+  std::vector<uint8_t> chunk(64 * 1024);
+  int ret;
+  do {
+    zs.next_out = chunk.data();
+    zs.avail_out = static_cast<uInt>(chunk.size());
+    ret = inflate(&zs, Z_NO_FLUSH);
+    if (ret != Z_OK && ret != Z_STREAM_END) {
+      inflateEnd(&zs);
+      return false;
+    }
+    out->insert(out->end(), chunk.data(),
+                chunk.data() + (chunk.size() - zs.avail_out));
+  } while (ret != Z_STREAM_END);
+  inflateEnd(&zs);
+  return true;
+}
+
+bool read_be_u16(std::istream& in, uint16_t* v) {
+  uint8_t b[2];
+  in.read(reinterpret_cast<char*>(b), 2);
+  if (in.gcount() != 2) return false;
+  *v = static_cast<uint16_t>((b[0] << 8) | b[1]);
+  return true;
+}
+
+bool read_be_u32(std::istream& in, uint32_t* v) {
+  uint8_t b[4];
+  in.read(reinterpret_cast<char*>(b), 4);
+  if (in.gcount() != 4) return false;
+  *v = (static_cast<uint32_t>(b[0]) << 24) |
+       (static_cast<uint32_t>(b[1]) << 16) |
+       (static_cast<uint32_t>(b[2]) << 8) | static_cast<uint32_t>(b[3]);
+  return true;
+}
+
+bool load_pac_into_context(const char* pac_path, const char* vni_key,
+                           Context* ctx) {
+  uint8_t key[16];
+  if (!hex_to_key16(vni_key, key)) {
+    std::fprintf(
+        stderr,
+        "VNI: invalid PAC key (must be 32 hex chars); refusing to load %s\n",
+        pac_path);
+    return false;
+  }
+  std::ifstream pac(pac_path, std::ios::binary);
+  if (!pac.is_open()) return false;
+  char magic[4] = {0, 0, 0, 0};
+  pac.read(magic, 4);
+  if (pac.gcount() != 4 || std::memcmp(magic, "PAC ", 4) != 0) {
+    std::fprintf(stderr, "VNI: %s is not a valid PAC file\n", pac_path);
+    return false;
+  }
+  const int version = pac.get();
+  if (version < 1 || version > 2) {
+    std::fprintf(stderr, "VNI: %s is PAC v%d, only v1 and v2 are supported\n",
+                 pac_path, version);
+    return false;
+  }
+  while (pac.peek() != std::char_traits<char>::eof()) {
+    uint16_t type;
+    uint32_t len;
+    if (!read_be_u16(pac, &type) || !read_be_u32(pac, &len)) {
+      std::fprintf(stderr, "VNI: malformed PAC chunk header in %s\n",
+                   pac_path);
+      return false;
+    }
+    if (len == 0 || (len % 16) != 0) {
+      std::fprintf(stderr, "VNI: bad PAC chunk size %u in %s\n",
+                   static_cast<unsigned>(len), pac_path);
+      return false;
+    }
+    std::vector<uint8_t> enc(len);
+    pac.read(reinterpret_cast<char*>(enc.data()), len);
+    if (static_cast<uint32_t>(pac.gcount()) != len) {
+      std::fprintf(stderr, "VNI: short read on PAC chunk in %s\n", pac_path);
+      return false;
+    }
+    if (version == 2) {
+      // PAC v2 reverses all 32 bits of every four-byte word of the ciphertext
+      // (byte order and the bits of each byte). The operation is its own
+      // inverse and restores the v1 AES ciphertext (dmd-extensions
+      // VniLoader.DecodePacV2).
+      for (size_t i = 0; i + 4 <= enc.size(); i += 4) {
+        const uint8_t b0 = reverse_bits(enc[i + 3]);
+        const uint8_t b1 = reverse_bits(enc[i + 2]);
+        const uint8_t b2 = reverse_bits(enc[i + 1]);
+        const uint8_t b3 = reverse_bits(enc[i]);
+        enc[i] = b0;
+        enc[i + 1] = b1;
+        enc[i + 2] = b2;
+        enc[i + 3] = b3;
+      }
+    }
+    auto plain = aes128_cbc_decrypt(enc.data(), enc.size(), key, key);
+    std::vector<uint8_t> raw;
+    if (!gunzip_buffer(plain.data(), plain.size(), &raw)) {
+      std::fprintf(stderr, "VNI: PAC chunk decompression failed in %s\n",
+                   pac_path);
+      return false;
+    }
+    std::string asStr(raw.begin(), raw.end());
+    std::istringstream iss(asStr, std::ios::binary);
+    if (type == 1) {
+      auto pal = std::make_unique<PalFile>();
+      if (!read_pal_file(iss, pal.get())) return false;
+      ctx->pal = std::move(pal);
+    } else if (type == 2) {
+      // the animation chunk is VNI or FSQ; FSQ needs the palette's mappings,
+      // and the palette chunk comes first
+      auto vni_obj = std::make_unique<VniFile>();
+      if (!read_animation_file(raw, ctx->pal.get(), vni_obj.get()))
+        return false;
+      ctx->vni = std::move(vni_obj);
+    } else {
+      std::fprintf(stderr, "VNI: unknown PAC chunk type %u in %s\n",
+                   static_cast<unsigned>(type), pac_path);
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 Vni_Context* Vni_LoadFromPaths(const char* pal_path, const char* vni_path,
                                const char* pac_path, const char* vni_key) {
   auto ctx = std::make_unique<Context>();
 
   if (pac_path && pac_path[0] != '\0') {
-    std::fprintf(stderr,
-                 "VNI: encrypted PAC files are not supported; ignoring "
-                 "pac_path.\n");
+    if (!load_pac_into_context(pac_path, vni_key, ctx.get())) {
+      return nullptr;
+    }
   }
-  (void)vni_key;
 
   if (pal_path && pal_path[0] != '\0') {
     std::ifstream pal_file(pal_path, std::ios::binary);
@@ -868,11 +1305,14 @@ Vni_Context* Vni_LoadFromPaths(const char* pal_path, const char* vni_path,
       ctx->pal = std::move(pal);
     }
   }
+  // vni_path is the animation file: a .vni, or the .fsq of a v1 palette
   if (vni_path && vni_path[0] != '\0') {
     std::ifstream vni_file(vni_path, std::ios::binary);
     if (vni_file.is_open()) {
+      std::vector<uint8_t> data((std::istreambuf_iterator<char>(vni_file)),
+                                std::istreambuf_iterator<char>());
       auto vni_obj = std::make_unique<VniFile>();
-      if (!read_vni_file(vni_file, vni_obj.get())) {
+      if (!read_animation_file(data, ctx->pal.get(), vni_obj.get())) {
         return nullptr;
       }
       ctx->vni = std::move(vni_obj);
